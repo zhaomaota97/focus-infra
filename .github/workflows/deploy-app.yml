@@ -23,9 +23,10 @@ on:
         required: true
         type: string
       domain:
-        description: 域名，多个用英文逗号分隔（都会路由到本服务）
-        required: true
+        description: 域名，多个用英文逗号分隔（都会路由到本服务）；内网服务（如数据库）留空则不建路由、跳过 HTTP 健康检查
+        required: false
         type: string
+        default: ''
       port:
         description: 容器内监听端口
         required: false
@@ -51,6 +52,11 @@ on:
         required: false
         type: string
         default: ''
+      transport:
+        description: acr（默认，镜像推 ACR）或 ssh（构建后直接经 SSH 传到服务器，无需 ACR 仓库）
+        required: false
+        type: string
+        default: acr
       build_command:
         description: type=static 时的构建命令
         required: false
@@ -116,15 +122,23 @@ jobs:
         with:
           node-version: ${{ inputs.node_version }}
 
-      - name: 构建并推送镜像到 ACR
+      - name: 构建镜像
         if: inputs.type != 'compose'
         run: |
           set -euo pipefail
           TAG="${GITHUB_SHA::12}"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
 
-          printf '%s' "${{ secrets.ACR_PASSWORD }}" \
-            | docker login --username "${{ secrets.ACR_USERNAME }}" --password-stdin "$REGISTRY_PUBLIC"
+          if [ "${{ inputs.transport }}" = "ssh" ]; then
+            IMAGE="$APP:$TAG"
+            echo "传输方式: ssh（不经 ACR，构建后直接传到服务器）"
+          else
+            IMAGE="$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
+            echo "传输方式: acr"
+            printf '%s' "${{ secrets.ACR_PASSWORD }}" \
+              | docker login --username "${{ secrets.ACR_USERNAME }}" --password-stdin "$REGISTRY_PUBLIC"
+          fi
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
           if [ "${{ inputs.type }}" = "static" ]; then
             ${{ inputs.build_command }}
@@ -138,21 +152,31 @@ jobs:
           DOCKERFILE
             sed -i "s|PLACEHOLDER_DIST|${{ inputs.dist_dir }}|" Dockerfile.deploy
 
-            docker build -f Dockerfile.deploy -t "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" .
+            docker build -f Dockerfile.deploy -t "$IMAGE" .
           elif [ "${{ inputs.type }}" = "image" ]; then
             SRC="${{ inputs.source_image }}"
             if [ -z "$SRC" ]; then echo "::error::type=image 必须提供 source_image"; exit 1; fi
             echo "从上游拉取 $SRC（在 runner 上，能连 Docker Hub）"
             docker pull "$SRC"
-            docker tag "$SRC" "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
+            docker tag "$SRC" "$IMAGE"
           else
-            docker build -f "${{ inputs.dockerfile }}" -t "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" .
+            docker build -f "${{ inputs.dockerfile }}" -t "$IMAGE" .
           fi
 
-          docker tag "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" "$REGISTRY_PUBLIC/$NAMESPACE/$APP:latest"
-          docker push "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
-          docker push "$REGISTRY_PUBLIC/$NAMESPACE/$APP:latest"
-          echo "已推送 $REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
+          if [ "${{ inputs.transport }}" != "ssh" ]; then
+            docker tag "$IMAGE" "$REGISTRY_PUBLIC/$NAMESPACE/$APP:latest"
+            docker push "$IMAGE"
+            docker push "$REGISTRY_PUBLIC/$NAMESPACE/$APP:latest"
+            echo "已推送 $IMAGE"
+          fi
+
+      - name: 传输镜像（ssh 模式，不经 ACR）
+        if: inputs.type != 'compose' && inputs.transport == 'ssh'
+        run: |
+          set -euo pipefail
+          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          docker save "$IMAGE" | gzip -9 | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" 'gunzip | docker load'
+          echo "已传输 $IMAGE"
 
       - name: 配置 SSH
         run: |
@@ -196,7 +220,13 @@ jobs:
               if [ -z "$SANS" ]; then SANS="$d"; else SANS="$SANS,$d"; fi
             fi
           done
-          echo "路由规则: $RULE / 主域: $MAIN / SAN: ${SANS:-无}"
+            echo "路由规则: $RULE / 主域: $MAIN / SAN: ${SANS:-无}"
+
+            if [ "${{ inputs.transport }}" = "ssh" ]; then
+              IMAGE_REF="${APP}:${TAG}"; PULL_POLICY="never"
+            else
+              IMAGE_REF="${REGISTRY_VPC}/${NAMESPACE}/${APP}:${TAG}"; PULL_POLICY="always"
+            fi
 
           TLS_SANS_LABEL=""
           if [ -n "$SANS" ]; then
@@ -206,10 +236,10 @@ jobs:
           cat > compose.yml <<EOF
           services:
             ${APP}:
-              image: ${REGISTRY_VPC}/${NAMESPACE}/${APP}:${TAG}
+              image: ${IMAGE_REF}
               container_name: ${APP}
               restart: unless-stopped
-              pull_policy: always
+              pull_policy: ${PULL_POLICY}
               mem_limit: ${{ inputs.memory_limit }}
               networks:
                 - edge
@@ -251,14 +281,14 @@ jobs:
         run: |
           set -euo pipefail
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
-          if [ "${{ inputs.type }}" != "compose" ]; then
+          if [ "${{ inputs.type }}" != "compose" ] && [ "${{ inputs.transport }}" != "ssh" ]; then
             printf '%s' "${{ secrets.ACR_PASSWORD }}" \
               | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
                   "docker login --username '${{ secrets.ACR_USERNAME }}' --password-stdin '$REGISTRY_VPC' >/dev/null && echo 'ACR 登录 OK'"
           fi
 
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
-            "APP='$APP' TYPE='${{ inputs.type }}' HEALTH_PATH='${{ inputs.health_path }}' DOMAIN='$(echo "${{ inputs.domain }}" | cut -d',' -f1)' bash -s" <<'REMOTE'
+            "APP='$APP' TYPE='${{ inputs.type }}' TRANSPORT='${{ inputs.transport }}' HEALTH_PATH='${{ inputs.health_path }}' DOMAIN='$(echo "${{ inputs.domain }}" | cut -d',' -f1)' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "/srv/stack/$APP"
 
@@ -266,7 +296,7 @@ jobs:
           if [ -f compose.yml ]; then cp compose.yml compose.prev.yml; fi
           mv compose.next.yml compose.yml
 
-          if [ "$TYPE" != "compose" ]; then docker compose -p "$APP" pull; fi
+          if [ "$TYPE" != "compose" ] && [ "$TRANSPORT" != "ssh" ]; then docker compose -p "$APP" pull; fi
           # compose 模式下额外文件（脚本/配置）变化不会改变 compose 本身，
           # 必须强制重建容器才能加载新代码。
           if [ "$TYPE" = "compose" ]; then
@@ -276,14 +306,25 @@ jobs:
           fi
 
           ok=""
-          for i in $(seq 1 30); do
-            code=$(curl -fsSk -o /dev/null -w '%{http_code}' -m 5 "https://$DOMAIN$HEALTH_PATH" 2>/dev/null || true)
-            # 2xx / 3xx 都算健康：有些服务状态接口返回 204，有些根路径 302 到登录页
-            case "$code" in
-              2??|3??) ok="1"; echo "健康检查通过: https://$DOMAIN$HEALTH_PATH -> $code"; break ;;
-            esac
-            sleep 2
-          done
+          if [ -z "${DOMAIN:-}" ]; then
+            # 内网服务（没有域名）：不做 HTTP 检查，改为确认容器都起来了
+            echo "无域名，按内网服务处理：检查容器状态"
+            for i in $(seq 1 30); do
+              if docker compose -p "$APP" ps --format '{{.State}}' | grep -qvE '^(running|exited)$'; then sleep 2; continue; fi
+              if docker compose -p "$APP" ps --format '{{.Name}} {{.State}}' | grep -q "running"; then ok="1"; break; fi
+              sleep 2
+            done
+            [ -n "$ok" ] && echo "容器已启动: $(docker compose -p "$APP" ps --format '{{.Name}} {{.Status}}')"
+          else
+            for i in $(seq 1 30); do
+              code=$(curl -fsSk -o /dev/null -w '%{http_code}' -m 5 "https://$DOMAIN$HEALTH_PATH" 2>/dev/null || true)
+              # 2xx / 3xx 都算健康：有些服务状态接口返回 204，有些根路径 302 到登录页
+              case "$code" in
+                2??|3??) ok="1"; echo "健康检查通过: https://$DOMAIN$HEALTH_PATH -> $code"; break ;;
+              esac
+              sleep 2
+            done
+          fi
 
           if [ -z "$ok" ]; then
             echo "::error::健康检查失败（https://$DOMAIN$HEALTH_PATH），回滚到上一版本"
