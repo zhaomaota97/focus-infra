@@ -212,5 +212,16 @@ jobs:
           fi
 
           docker image prune -f --filter "until=168h" >/dev/null 2>&1 || true
+
+          # 只保留当前版本 + 上一个版本的镜像，避免几十次部署后堆满磁盘
+          KEEP1=$(grep -oE 'image: [^ ]+' compose.yml | head -1 | awk -F: '{print $NF}')
+          KEEP2=""
+          if [ -f compose.prev.yml ]; then KEEP2=$(grep -oE 'image: [^ ]+' compose.prev.yml | head -1 | awk -F: '{print $NF}'); fi
+          for t in $(docker images "$APP" --format '{{.Tag}}'); do
+            if [ "$t" != "$KEEP1" ] && [ "$t" != "$KEEP2" ] && [ "$t" != "latest" ]; then
+              docker rmi -f "$APP:$t" >/dev/null 2>&1 || true
+            fi
+          done
+
           echo "部署完成: $(docker compose -p "$APP" ps --format '{{.Name}} {{.Status}}')"
           REMOTE
