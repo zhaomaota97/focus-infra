@@ -32,7 +32,7 @@ on:
         type: number
         default: 80
       type:
-        description: static（自动构建静态站）/ docker（用仓库自带 Dockerfile）/ image（直接部署现成镜像，如 logto/logto）
+        description: static（自动构建静态站）/ docker（用仓库自带 Dockerfile）/ image（直接部署现成镜像，如 logto/logto）/ compose（多容器栈）
         required: false
         type: string
         default: static
@@ -41,6 +41,11 @@ on:
         required: false
         type: string
         default: ''
+      compose_file:
+        description: type=compose 时仓库里的 compose 文件路径
+        required: false
+        type: string
+        default: docker-compose.yml
       build_command:
         description: type=static 时的构建命令
         required: false
@@ -78,10 +83,11 @@ on:
         required: true
       DEPLOY_SSH_KEY:
         required: true
+      # 只有 static / docker / image 三种类型需要；type=compose 不用 ACR
       ACR_USERNAME:
-        required: true
+        required: false
       ACR_PASSWORD:
-        required: true
+        required: false
 
 concurrency:
   group: deploy-${{ inputs.app }}
@@ -106,6 +112,7 @@ jobs:
           node-version: ${{ inputs.node_version }}
 
       - name: 构建并推送镜像到 ACR
+        if: inputs.type != 'compose'
         run: |
           set -euo pipefail
           TAG="${GITHUB_SHA::12}"
@@ -153,10 +160,28 @@ jobs:
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "$USER@$HOST" 'echo "SSH OK: $(whoami)@$(hostname)"'
 
+      - name: 拉取并传输镜像（compose 模式，不经 ACR）
+        if: inputs.type == 'compose'
+        run: |
+          set -euo pipefail
+          CFILE="${{ inputs.compose_file }}"
+          echo "compose 文件: $CFILE"
+          # runner 能连 Docker Hub，服务器不能；所以在 runner 上拉齐再整体传过去
+          docker compose -f "$CFILE" pull
+          IMAGES=$(docker compose -f "$CFILE" config --images)
+          echo "需要传输的镜像:"; echo "$IMAGES"
+          HOST="$(cat ~/.deploy_host 2>/dev/null || echo "${{ secrets.DEPLOY_HOST }}")"
+          USER="$(cat ~/.deploy_user 2>/dev/null || echo "${{ secrets.DEPLOY_USER }}")"
+          docker save $IMAGES | gzip -9 | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" 'gunzip | docker load'
+
       - name: 渲染并上传 compose
         run: |
           set -euo pipefail
-          RULE=""; MAIN=""; SANS=""
+          if [ "${{ inputs.type }}" = "compose" ]; then
+            cp "${{ inputs.compose_file }}" compose.yml
+            echo "--- compose（直接来自仓库）---"; cat compose.yml
+          else
+            RULE=""; MAIN=""; SANS=""
           IFS=',' read -ra DOMAINS <<< "${{ inputs.domain }}"
           for d in "${DOMAINS[@]}"; do
             d="$(echo "$d" | tr -d '[:space:]')"
@@ -198,6 +223,7 @@ jobs:
           EOF
 
           echo "--- 渲染结果 ---"; cat compose.yml
+          fi
 
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" "mkdir -p /srv/stack/$APP"
@@ -207,12 +233,14 @@ jobs:
         run: |
           set -euo pipefail
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
-          printf '%s' "${{ secrets.ACR_PASSWORD }}" \
-            | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
-                "docker login --username '${{ secrets.ACR_USERNAME }}' --password-stdin '$REGISTRY_VPC' >/dev/null && echo 'ACR 登录 OK'"
+          if [ "${{ inputs.type }}" != "compose" ]; then
+            printf '%s' "${{ secrets.ACR_PASSWORD }}" \
+              | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
+                  "docker login --username '${{ secrets.ACR_USERNAME }}' --password-stdin '$REGISTRY_VPC' >/dev/null && echo 'ACR 登录 OK'"
+          fi
 
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
-            "APP='$APP' HEALTH_PATH='${{ inputs.health_path }}' DOMAIN='$(echo "${{ inputs.domain }}" | cut -d',' -f1)' bash -s" <<'REMOTE'
+            "APP='$APP' TYPE='${{ inputs.type }}' HEALTH_PATH='${{ inputs.health_path }}' DOMAIN='$(echo "${{ inputs.domain }}" | cut -d',' -f1)' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "/srv/stack/$APP"
 
@@ -220,7 +248,7 @@ jobs:
           if [ -f compose.yml ]; then cp compose.yml compose.prev.yml; fi
           mv compose.next.yml compose.yml
 
-          docker compose -p "$APP" pull
+          if [ "$TYPE" != "compose" ]; then docker compose -p "$APP" pull; fi
           docker compose -p "$APP" up -d --remove-orphans
 
           ok=""
