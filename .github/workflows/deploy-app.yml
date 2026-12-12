@@ -67,6 +67,11 @@ on:
         required: false
         type: boolean
         default: false
+      volumes:
+        description: 额外挂载（空格分隔，形如 /host/path:/container/path:ro）；宿主机目录需事先存在
+        required: false
+        type: string
+        default: ''
       build_command:
         description: type=static 时的构建命令
         required: false
@@ -262,6 +267,7 @@ jobs:
               pull_policy: ${PULL_POLICY}
               mem_limit: ${{ inputs.memory_limit }}
           ${ENV_BLOCK}
+          #VOLUMES_MARKER#
               networks:
                 - edge
           ${EXTRA_NET_ITEM}
@@ -282,6 +288,16 @@ jobs:
           if [ "${{ inputs.data_network }}" = "true" ]; then
             printf '  data:\n    external: true\n' >> compose.yml
           fi
+
+          # 额外挂载：先写临时块再插入到占位符处（避免多行变量破坏 YAML 缩进）
+          if [ -n "${{ inputs.volumes }}" ]; then
+            {
+              echo "    volumes:"
+              for v in ${{ inputs.volumes }}; do echo "      - $v"; done
+            } > /tmp/vols.txt
+            sed -i "/#VOLUMES_MARKER#/r /tmp/vols.txt" compose.yml
+          fi
+          sed -i "/#VOLUMES_MARKER#/d" compose.yml
 
           echo "--- 渲染结果 ---"; cat compose.yml
           fi
