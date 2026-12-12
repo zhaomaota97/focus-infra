@@ -141,7 +141,8 @@ ssh deploy@47.102.218.59
 docker ps                                      # 所有容器
 docker logs -f <app>                           # 应用日志
 cd /srv/stack/<app> && docker compose logs -f
-docker exec traefik traefik healthcheck        # 边缘自检
+docker inspect traefik --format '{{.State.Status}}'   # 边缘进程状态
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: focus.beer' http://127.0.0.1:80/   # 应返回 301
 ```
 
 ## 回滚
