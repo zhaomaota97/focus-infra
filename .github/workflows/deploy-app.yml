@@ -46,6 +46,11 @@ on:
         required: false
         type: string
         default: docker-compose.yml
+      extra_files:
+        description: 额外要上传到 /srv/stack/<app>/ 的文件（相对路径，逗号分隔），用于挂载脚本/配置
+        required: false
+        type: string
+        default: ''
       build_command:
         description: type=static 时的构建命令
         required: false
@@ -228,6 +233,19 @@ jobs:
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" "mkdir -p /srv/stack/$APP"
           scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes compose.yml "$USER@$HOST:/srv/stack/$APP/compose.next.yml"
+
+          # 附加文件（如挂载进容器的脚本/配置），保持相对目录结构
+          IFS=',' read -ra EXTRA <<< "${{ inputs.extra_files }}"
+          for f in "${EXTRA[@]}"; do
+            f="$(echo "$f" | tr -d '[:space:]')"
+            [ -z "$f" ] && continue
+            dir="$(dirname "$f")"
+            if [ "$dir" != "." ]; then
+              ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" "mkdir -p /srv/stack/$APP/$dir"
+            fi
+            scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$f" "$USER@$HOST:/srv/stack/$APP/$f"
+            echo "已上传附加文件: $f"
+          done
 
       - name: 切换并健康检查
         run: |
