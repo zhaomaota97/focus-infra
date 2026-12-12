@@ -32,10 +32,15 @@ on:
         type: number
         default: 80
       type:
-        description: static（自动构建静态站）或 docker（使用仓库自带 Dockerfile）
+        description: static（自动构建静态站）/ docker（用仓库自带 Dockerfile）/ image（直接部署现成镜像，如 logto/logto）
         required: false
         type: string
         default: static
+      source_image:
+        description: type=image 时的上游镜像，如 logto/logto:1.24 或 postgres:15
+        required: false
+        type: string
+        default: ''
       build_command:
         description: type=static 时的构建命令
         required: false
@@ -122,6 +127,12 @@ jobs:
             sed -i "s|PLACEHOLDER_DIST|${{ inputs.dist_dir }}|" Dockerfile.deploy
 
             docker build -f Dockerfile.deploy -t "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" .
+          elif [ "${{ inputs.type }}" = "image" ]; then
+            SRC="${{ inputs.source_image }}"
+            if [ -z "$SRC" ]; then echo "::error::type=image 必须提供 source_image"; exit 1; fi
+            echo "从上游拉取 $SRC（在 runner 上，能连 Docker Hub）"
+            docker pull "$SRC"
+            docker tag "$SRC" "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
           else
             docker build -f "${{ inputs.dockerfile }}" -t "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" .
           fi
