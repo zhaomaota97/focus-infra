@@ -254,7 +254,10 @@ jobs:
           ok=""
           for i in $(seq 1 30); do
             code=$(curl -fsSk -o /dev/null -w '%{http_code}' -m 5 "https://$DOMAIN$HEALTH_PATH" 2>/dev/null || true)
-            if [ "$code" = "200" ]; then ok="1"; echo "健康检查通过: https://$DOMAIN$HEALTH_PATH -> $code"; break; fi
+            # 2xx / 3xx 都算健康：有些服务状态接口返回 204，有些根路径 302 到登录页
+            case "$code" in
+              2??|3??) ok="1"; echo "健康检查通过: https://$DOMAIN$HEALTH_PATH -> $code"; break ;;
+            esac
             sleep 2
           done
 
