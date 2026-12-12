@@ -9,7 +9,11 @@ name: deploy-app
 #       with: { app: my-app, domain: my.focus.beer }
 #       secrets: inherit
 #
-# 流程：构建镜像 → 直接传到服务器（不走镜像仓库）→ 渲染 compose → Traefik 自动路由/签证书 → 健康检查失败自动回滚。
+# 流程：构建镜像 → 推阿里云 ACR → 服务器从 ACR 内网拉取 → Traefik 自动路由/签证书 → 健康检查失败自动回滚。
+#
+# 为什么用 ACR：大陆网络访问 Docker Hub 会被阻断（registry-1.docker.io 直接超时），
+# 但 ACR 同区域 VPC 端点可达（约 60ms）。基础镜像由 GitHub runner 拉取（那边通），
+# 服务器只从 ACR 拉自己的应用镜像，完全不碰 Docker Hub。
 
 on:
   workflow_call:
@@ -69,16 +73,25 @@ on:
         required: true
       DEPLOY_SSH_KEY:
         required: true
+      ACR_USERNAME:
+        required: true
+      ACR_PASSWORD:
+        required: true
 
 concurrency:
   group: deploy-${{ inputs.app }}
   cancel-in-progress: false
 
+env:
+  APP: ${{ inputs.app }}
+  # 阿里云容器镜像服务（个人版，上海）。CI 走公网推，服务器走 VPC 内网拉。
+  REGISTRY_PUBLIC: crpi-5sbpw8dtxtotjjw4.cn-shanghai.personal.cr.aliyuncs.com
+  REGISTRY_VPC: crpi-5sbpw8dtxtotjjw4-vpc.cn-shanghai.personal.cr.aliyuncs.com
+  NAMESPACE: zhaomaota
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    env:
-      APP: ${{ inputs.app }}
     steps:
       - uses: actions/checkout@v4
 
@@ -87,11 +100,14 @@ jobs:
         with:
           node-version: ${{ inputs.node_version }}
 
-      - name: 构建镜像
+      - name: 构建并推送镜像到 ACR
         run: |
           set -euo pipefail
           TAG="${GITHUB_SHA::12}"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+          printf '%s' "${{ secrets.ACR_PASSWORD }}" \
+            | docker login --username "${{ secrets.ACR_USERNAME }}" --password-stdin "$REGISTRY_PUBLIC"
 
           if [ "${{ inputs.type }}" = "static" ]; then
             ${{ inputs.build_command }}
@@ -105,12 +121,15 @@ jobs:
           DOCKERFILE
             sed -i "s|PLACEHOLDER_DIST|${{ inputs.dist_dir }}|" Dockerfile.deploy
 
-            docker build -f Dockerfile.deploy -t "$APP:$TAG" -t "$APP:latest" .
+            docker build -f Dockerfile.deploy -t "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" .
           else
-            docker build -f "${{ inputs.dockerfile }}" -t "$APP:$TAG" -t "$APP:latest" .
+            docker build -f "${{ inputs.dockerfile }}" -t "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" .
           fi
 
-          docker image inspect "$APP:$TAG" --format '镜像 {{.RepoTags}} 大小 {{.Size}}'
+          docker tag "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG" "$REGISTRY_PUBLIC/$NAMESPACE/$APP:latest"
+          docker push "$REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
+          docker push "$REGISTRY_PUBLIC/$NAMESPACE/$APP:latest"
+          echo "已推送 $REGISTRY_PUBLIC/$NAMESPACE/$APP:$TAG"
 
       - name: 配置 SSH
         run: |
@@ -122,12 +141,6 @@ jobs:
           echo "${{ secrets.DEPLOY_USER }}" > ~/.deploy_user
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "$USER@$HOST" 'echo "SSH OK: $(whoami)@$(hostname)"'
-
-      - name: 传输镜像到服务器
-        run: |
-          set -euo pipefail
-          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
-          docker save "$APP:$TAG" | gzip -9 | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" 'gunzip | docker load'
 
       - name: 渲染并上传 compose
         run: |
@@ -152,10 +165,10 @@ jobs:
           cat > compose.yml <<EOF
           services:
             ${APP}:
-              image: ${APP}:${TAG}
+              image: ${REGISTRY_VPC}/${NAMESPACE}/${APP}:${TAG}
               container_name: ${APP}
               restart: unless-stopped
-              pull_policy: never
+              pull_policy: always
               mem_limit: ${{ inputs.memory_limit }}
               networks:
                 - edge
@@ -183,6 +196,10 @@ jobs:
         run: |
           set -euo pipefail
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          printf '%s' "${{ secrets.ACR_PASSWORD }}" \
+            | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
+                "docker login --username '${{ secrets.ACR_USERNAME }}' --password-stdin '$REGISTRY_VPC' >/dev/null && echo 'ACR 登录 OK'"
+
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
             "APP='$APP' HEALTH_PATH='${{ inputs.health_path }}' DOMAIN='$(echo "${{ inputs.domain }}" | cut -d',' -f1)' bash -s" <<'REMOTE'
           set -euo pipefail
@@ -192,6 +209,7 @@ jobs:
           if [ -f compose.yml ]; then cp compose.yml compose.prev.yml; fi
           mv compose.next.yml compose.yml
 
+          docker compose -p "$APP" pull
           docker compose -p "$APP" up -d --remove-orphans
 
           ok=""
@@ -211,15 +229,14 @@ jobs:
             exit 1
           fi
 
+          # 本地只留最近两个版本的镜像（其余都在 ACR 里，随时可拉）
           docker image prune -f --filter "until=168h" >/dev/null 2>&1 || true
-
-          # 只保留当前版本 + 上一个版本的镜像，避免几十次部署后堆满磁盘
           KEEP1=$(grep -oE 'image: [^ ]+' compose.yml | head -1 | awk -F: '{print $NF}')
           KEEP2=""
           if [ -f compose.prev.yml ]; then KEEP2=$(grep -oE 'image: [^ ]+' compose.prev.yml | head -1 | awk -F: '{print $NF}'); fi
-          for t in $(docker images "$APP" --format '{{.Tag}}'); do
+          for t in $(docker images "${APP}" --format '{{.Tag}}'); do
             if [ "$t" != "$KEEP1" ] && [ "$t" != "$KEEP2" ] && [ "$t" != "latest" ]; then
-              docker rmi -f "$APP:$t" >/dev/null 2>&1 || true
+              docker rmi -f "${APP}:$t" >/dev/null 2>&1 || true
             fi
           done
 
