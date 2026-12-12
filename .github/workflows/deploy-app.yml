@@ -245,13 +245,12 @@ jobs:
 
           ENV_BLOCK=""
           if [ "${{ inputs.use_env_file }}" = "true" ]; then
-            ENV_BLOCK="              env_file:
-                - .env"
+            ENV_BLOCK="    env_file: .env"
           fi
 
           EXTRA_NET_ITEM=""
           if [ "${{ inputs.data_network }}" = "true" ]; then
-            EXTRA_NET_ITEM="                - data"
+            EXTRA_NET_ITEM="      - data"
           fi
 
           cat > compose.yml <<EOF
