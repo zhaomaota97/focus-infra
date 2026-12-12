@@ -180,14 +180,6 @@ jobs:
             echo "已推送 $IMAGE"
           fi
 
-      - name: 传输镜像（ssh 模式，不经 ACR）
-        if: inputs.type != 'compose' && inputs.transport == 'ssh'
-        run: |
-          set -euo pipefail
-          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
-          docker save "$IMAGE" | gzip -9 | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" 'gunzip | docker load'
-          echo "已传输 $IMAGE"
-
       - name: 配置 SSH
         run: |
           set -euo pipefail
@@ -198,6 +190,14 @@ jobs:
           echo "${{ secrets.DEPLOY_USER }}" > ~/.deploy_user
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "$USER@$HOST" 'echo "SSH OK: $(whoami)@$(hostname)"'
+
+      - name: 传输镜像（ssh 模式，不经 ACR）
+        if: inputs.type != 'compose' && inputs.transport == 'ssh'
+        run: |
+          set -euo pipefail
+          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          docker save "$IMAGE" | gzip -9 | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" 'gunzip | docker load'
+          echo "已传输 $IMAGE"
 
       - name: 拉取并传输镜像（compose 模式，不经 ACR）
         if: inputs.type == 'compose'
