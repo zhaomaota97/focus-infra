@@ -79,12 +79,26 @@ jobs:
 
 | 场景 | type | 例子 |
 |---|---|---|
-| 前端静态站（Vite/React…） | `static` | 本仓库的 focus-website |
+| 前端静态站（Vite/React…） | `static` | focus-website |
 | 自己的后端（有 Dockerfile） | `docker` | llm-gateway |
-| 第三方现成镜像（Logto / Postgres / Redis） | `image` | `source_image: logto/logto:1.24` |
+| 第三方现成镜像（单容器） | `image` | `source_image: postgres:15` |
+| 多容器栈（服务 + 数据库） | `compose` | focus-auth（Logto + PostgreSQL） |
 
 > `type: image` 的意义：让 **CI 去 Docker Hub 拉镜像**，重打 tag 后推进 ACR，服务器再从 ACR 内网拉。
 > 这样第三方服务也永远不需要服务器能访问 Docker Hub。
+
+> `type: compose` 的意义：一个仓库里放 `docker-compose.yml`，流水线**在 runner 上把镜像拉齐**（`docker compose pull`），
+> `docker save | ssh | docker load` 传到服务器后 `up -d`。这样多容器栈（Logto + Postgres）也不需要 ACR 建仓库。
+> 服务器侧的密钥放 `/srv/stack/<app>/.env`（600），compose 里用 `${VAR}` 引用；**改完 .env 要重跑一次 workflow**。
+> compose 里要自己写好 Traefik labels 和 `networks: edge: external: true`。
+
+### Traefik 的两个坑（已在 focus-auth 里踩过）
+
+1. **一个容器暴露多个端口时**，必须显式给每个 router 指定 service：
+   `traefik.http.routers.<name>.service=<service>`，否则报 `cannot be linked automatically with multiple Services`。
+2. **应用若靠 `X-Forwarded-Proto` 判断协议**，要确认它真的信任代理头（Logto 是 `TRUST_PROXY_HEADER`，不是旧版的 `TRUST_PROXY`），
+   否则它生成的 OAuth/OIDC 端点会是 `http://`，客户端会直接坏掉。
+
 
 ### ⚠️ 新应用名必须先建 ACR 仓库
 
