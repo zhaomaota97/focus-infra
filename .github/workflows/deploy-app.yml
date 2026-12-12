@@ -267,7 +267,13 @@ jobs:
           mv compose.next.yml compose.yml
 
           if [ "$TYPE" != "compose" ]; then docker compose -p "$APP" pull; fi
-          docker compose -p "$APP" up -d --remove-orphans
+          # compose 模式下额外文件（脚本/配置）变化不会改变 compose 本身，
+          # 必须强制重建容器才能加载新代码。
+          if [ "$TYPE" = "compose" ]; then
+            docker compose -p "$APP" up -d --remove-orphans --force-recreate
+          else
+            docker compose -p "$APP" up -d --remove-orphans
+          fi
 
           ok=""
           for i in $(seq 1 30); do
