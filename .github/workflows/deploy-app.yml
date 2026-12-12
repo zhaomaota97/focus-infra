@@ -1,0 +1,204 @@
+name: deploy-app
+
+# Focus 统一部署流程（可复用 workflow）。
+#
+# 应用仓库里只放 5 行：
+#   jobs:
+#     deploy:
+#       uses: zhaomaota97/focus-infra/.github/workflows/deploy-app.yml@v1
+#       with: { app: my-app, domain: my.focus.beer }
+#       secrets: inherit
+#
+# 流程：构建镜像 → 直接传到服务器（不走镜像仓库）→ 渲染 compose → Traefik 自动路由/签证书 → 健康检查失败自动回滚。
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: 应用名（kebab-case；用作容器名、服务器目录名、镜像名）
+        required: true
+        type: string
+      domain:
+        description: 域名，多个用英文逗号分隔（都会路由到本服务）
+        required: true
+        type: string
+      port:
+        description: 容器内监听端口
+        required: false
+        type: number
+        default: 80
+      type:
+        description: static（自动构建静态站）或 docker（使用仓库自带 Dockerfile）
+        required: false
+        type: string
+        default: static
+      build_command:
+        description: type=static 时的构建命令
+        required: false
+        type: string
+        default: npm ci && npm run build
+      dist_dir:
+        description: type=static 时的构建产物目录
+        required: false
+        type: string
+        default: dist
+      node_version:
+        description: 构建用 Node 版本
+        required: false
+        type: string
+        default: '22'
+      dockerfile:
+        description: type=docker 时的 Dockerfile 路径
+        required: false
+        type: string
+        default: Dockerfile
+      health_path:
+        description: 部署后健康检查路径
+        required: false
+        type: string
+        default: /
+      memory_limit:
+        description: 容器内存上限
+        required: false
+        type: string
+        default: 256m
+    secrets:
+      DEPLOY_HOST:
+        required: true
+      DEPLOY_USER:
+        required: true
+      DEPLOY_SSH_KEY:
+        required: true
+
+concurrency:
+  group: deploy-${{ inputs.app }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      APP: ${{ inputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: inputs.type == 'static'
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: 构建镜像
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_SHA::12}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+          if [ "${{ inputs.type }}" = "static" ]; then
+            ${{ inputs.build_command }}
+
+            printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  location /assets/ {\n    expires 30d;\n    add_header Cache-Control "public, immutable";\n    try_files $uri =404;\n  }\n  location / { try_files $uri $uri/ /index.html; }\n}\n' > nginx.deploy.conf
+
+            cat > Dockerfile.deploy <<'DOCKERFILE'
+          FROM nginx:1.27-alpine
+          COPY PLACEHOLDER_DIST /usr/share/nginx/html
+          COPY nginx.deploy.conf /etc/nginx/conf.d/default.conf
+          DOCKERFILE
+            sed -i "s|PLACEHOLDER_DIST|${{ inputs.dist_dir }}|" Dockerfile.deploy
+
+            docker build -f Dockerfile.deploy -t "$APP:$TAG" -t "$APP:latest" .
+          else
+            docker build -f "${{ inputs.dockerfile }}" -t "$APP:$TAG" -t "$APP:latest" .
+          fi
+
+          docker image inspect "$APP:$TAG" --format '镜像 {{.RepoTags}} 大小 {{.Size}}'
+
+      - name: 配置 SSH
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "${{ secrets.DEPLOY_HOST }}" > ~/.deploy_host
+          echo "${{ secrets.DEPLOY_USER }}" > ~/.deploy_user
+          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "$USER@$HOST" 'echo "SSH OK: $(whoami)@$(hostname)"'
+
+      - name: 传输镜像到服务器
+        run: |
+          set -euo pipefail
+          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          docker save "$APP:$TAG" | gzip -9 | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" 'gunzip | docker load'
+
+      - name: 渲染并上传 compose
+        run: |
+          set -euo pipefail
+          RULE=""
+          IFS=',' read -ra DOMAINS <<< "${{ inputs.domain }}"
+          for d in "${DOMAINS[@]}"; do
+            d="$(echo "$d" | tr -d '[:space:]')"
+            [ -z "$d" ] && continue
+            if [ -z "$RULE" ]; then RULE="Host(\`$d\`)"; else RULE="$RULE || Host(\`$d\`)"; fi
+          done
+          echo "路由规则: $RULE"
+
+          cat > compose.yml <<EOF
+          services:
+            ${APP}:
+              image: ${APP}:${TAG}
+              container_name: ${APP}
+              restart: unless-stopped
+              pull_policy: never
+              mem_limit: ${{ inputs.memory_limit }}
+              networks:
+                - edge
+              labels:
+                - traefik.enable=true
+                - traefik.docker.network=edge
+                - traefik.http.routers.${APP}.rule=${RULE}
+                - traefik.http.routers.${APP}.entrypoints=websecure
+                - traefik.http.routers.${APP}.tls.certresolver=le
+                - traefik.http.services.${APP}.loadbalancer.server.port=${{ inputs.port }}
+          networks:
+            edge:
+              external: true
+          EOF
+
+          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" "mkdir -p /srv/stack/$APP"
+          scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes compose.yml "$USER@$HOST:/srv/stack/$APP/compose.next.yml"
+
+      - name: 切换并健康检查
+        run: |
+          set -euo pipefail
+          HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" \
+            "APP='$APP' HEALTH_PATH='${{ inputs.health_path }}' DOMAIN='$(echo "${{ inputs.domain }}" | cut -d',' -f1)' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "/srv/stack/$APP"
+
+          # 记住上一个版本，用于回滚
+          if [ -f compose.yml ]; then cp compose.yml compose.prev.yml; fi
+          mv compose.next.yml compose.yml
+
+          docker compose -p "$APP" up -d --remove-orphans
+
+          ok=""
+          for i in $(seq 1 30); do
+            code=$(curl -fsSk -o /dev/null -w '%{http_code}' -m 5 "https://$DOMAIN$HEALTH_PATH" 2>/dev/null || true)
+            if [ "$code" = "200" ]; then ok="1"; echo "健康检查通过: https://$DOMAIN$HEALTH_PATH -> $code"; break; fi
+            sleep 2
+          done
+
+          if [ -z "$ok" ]; then
+            echo "::error::健康检查失败（https://$DOMAIN$HEALTH_PATH），回滚到上一版本"
+            if [ -f compose.prev.yml ]; then
+              mv compose.prev.yml compose.yml
+              docker compose -p "$APP" up -d --remove-orphans
+              echo "已回滚"
+            fi
+            exit 1
+          fi
+
+          docker image prune -f --filter "until=168h" >/dev/null 2>&1 || true
+          echo "部署完成: $(docker compose -p "$APP" ps --format '{{.Name}} {{.Status}}')"
+          REMOTE
