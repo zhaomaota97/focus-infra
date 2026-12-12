@@ -132,14 +132,22 @@ jobs:
       - name: 渲染并上传 compose
         run: |
           set -euo pipefail
-          RULE=""
+          RULE=""; MAIN=""; SANS=""
           IFS=',' read -ra DOMAINS <<< "${{ inputs.domain }}"
           for d in "${DOMAINS[@]}"; do
             d="$(echo "$d" | tr -d '[:space:]')"
             [ -z "$d" ] && continue
             if [ -z "$RULE" ]; then RULE="Host(\`$d\`)"; else RULE="$RULE || Host(\`$d\`)"; fi
+            if [ -z "$MAIN" ]; then MAIN="$d"; else
+              if [ -z "$SANS" ]; then SANS="$d"; else SANS="$SANS,$d"; fi
+            fi
           done
-          echo "路由规则: $RULE"
+          echo "路由规则: $RULE / 主域: $MAIN / SAN: ${SANS:-无}"
+
+          TLS_SANS_LABEL=""
+          if [ -n "$SANS" ]; then
+            TLS_SANS_LABEL="      - \"traefik.http.routers.${APP}.tls.domains[0].sans=${SANS}\""
+          fi
 
           cat > compose.yml <<EOF
           services:
@@ -152,16 +160,20 @@ jobs:
               networks:
                 - edge
               labels:
-                - traefik.enable=true
-                - traefik.docker.network=edge
-                - traefik.http.routers.${APP}.rule=${RULE}
-                - traefik.http.routers.${APP}.entrypoints=websecure
-                - traefik.http.routers.${APP}.tls.certresolver=le
-                - traefik.http.services.${APP}.loadbalancer.server.port=${{ inputs.port }}
+                - "traefik.enable=true"
+                - "traefik.docker.network=edge"
+                - "traefik.http.routers.${APP}.rule=${RULE}"
+                - "traefik.http.routers.${APP}.entrypoints=websecure"
+                - "traefik.http.routers.${APP}.tls.certresolver=le"
+                - "traefik.http.routers.${APP}.tls.domains[0].main=${MAIN}"
+          ${TLS_SANS_LABEL}
+                - "traefik.http.services.${APP}.loadbalancer.server.port=${{ inputs.port }}"
           networks:
             edge:
               external: true
           EOF
+
+          echo "--- 渲染结果 ---"; cat compose.yml
 
           HOST="$(cat ~/.deploy_host)"; USER="$(cat ~/.deploy_user)"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$USER@$HOST" "mkdir -p /srv/stack/$APP"
