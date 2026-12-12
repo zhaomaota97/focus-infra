@@ -65,7 +65,8 @@ jobs:
 
 | 输入 | 默认 | 说明 |
 |---|---|---|
-| `type` | `static` | `static` 自动跑 `build_command`；`docker` 用仓库自带 Dockerfile |
+| `type` | `static` | `static` 自动跑 `build_command`；`docker` 用仓库自带 Dockerfile；`image` 直接部署现成镜像 |
+| `source_image` | 空 | `type: image` 时的上游镜像，如 `logto/logto:1.24`、`postgres:15` |
 | `port` | `80` | 容器内监听端口 |
 | `build_command` | `npm ci && npm run build` | 静态站构建命令 |
 | `dist_dir` | `dist` | 静态产物目录 |
@@ -73,6 +74,28 @@ jobs:
 | `dockerfile` | `Dockerfile` | `type: docker` 时的路径 |
 | `health_path` | `/` | 部署后健康检查路径 |
 | `memory_limit` | `256m` | 容器内存上限（这台机只有 3.5 GB，别乱调大） |
+
+三种类型怎么选：
+
+| 场景 | type | 例子 |
+|---|---|---|
+| 前端静态站（Vite/React…） | `static` | 本仓库的 focus-website |
+| 自己的后端（有 Dockerfile） | `docker` | llm-gateway |
+| 第三方现成镜像（Logto / Postgres / Redis） | `image` | `source_image: logto/logto:1.24` |
+
+> `type: image` 的意义：让 **CI 去 Docker Hub 拉镜像**，重打 tag 后推进 ACR，服务器再从 ACR 内网拉。
+> 这样第三方服务也永远不需要服务器能访问 Docker Hub。
+
+### ⚠️ 新应用名必须先建 ACR 仓库
+
+ACR 个人版**关闭了「推送时自动创建仓库」**（实测：推到不存在的仓库名会 `denied: requested access to the resource is denied`）。
+所以每个**新的 `app` 名**，第一次部署前要在控制台建一次仓库：
+
+> 阿里云控制台 → 容器镜像服务 → 个人实例 → 命名空间 `zhaomaota` → 创建镜像仓库 → 仓库名填 `app` 输入里那个名字（如 `logto`）
+
+已存在仓库的应用不受影响。想彻底免掉这一步，要么在 ACR 控制台打开「自动创建仓库」，
+要么给我一把 RAM AccessKey（含 `cr:*`），我用 API 建仓库。
+
 
 ### 2. 配 5 个 secret
 
