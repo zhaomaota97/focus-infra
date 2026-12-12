@@ -6,23 +6,35 @@ Focus 所有应用的统一部署基础设施。**任何仓库推 `main` 就自�
 
 ```
 GitHub Actions（托管 runner）
-   │  1. 构建镜像（静态站自动 npm build）
-   │  2. docker save | ssh | docker load   ← 不走镜像仓库，避免国内拉不到 Docker Hub
-   │  3. 渲染 compose → scp 到服务器
+   │  1. 构建镜像（静态站自动 npm build，基础镜像在 runner 上从 Docker Hub 拉）
+   │  2. 推送镜像到阿里云 ACR（公网端点）
+   │  3. SSH 到服务器：登录 ACR → 渲染 compose → 从 ACR VPC 内网拉取 → 起容器
    ▼
-ECS 47.102.218.59
+ECS 47.102.218.59（cn-shanghai）
    /srv/edge/traefik        Traefik：80/443、按域名路由、Let's Encrypt 自动签证书
-   /srv/stack/<app>/       每个应用一个 compose + 自动生成的 .prev 回滚点
-   /srv/stack/<app>/compose.yml
+   /srv/stack/<app>/        每个应用一个 compose + 自动生成的回滚点
    │
    └─► docker network `edge` ──► 应用容器（不占宿主端口，无公网暴露）
 ```
 
-关键取舍：
+### 为什么用 ACR 而不是直接从 Docker Hub 拉
 
-- **不用镜像仓库**：服务器的 Docker Hub 出口是断的（拉镜像超时），ACR 又要额外维护凭据。现在镜像直接从 runner 用 SSH 送过去，静态站镜像约 25 MB，比走仓库还快。以后要做多机部署再换 ACR。
+服务器上实测：`registry-1.docker.io` / `auth.docker.io` 全部 **超时**（大陆网络层面阻断），
+而 ACR 的两个端点都是 **约 60 ms**：
+
+| 端点 | 服务器可达性 |
+|---|---|
+| `crpi-5sbpw8dtxtotjjw4.cn-shanghai.personal.cr.aliyuncs.com`（公网） | 401（通，需鉴权） |
+| `crpi-5sbpw8dtxtotjjw4-vpc.cn-shanghai.personal.cr.aliyuncs.com`（VPC 内网） | 401（通，约 60 ms） |
+
+因此：**基础镜像在 GitHub runner 上拉**（那边 Docker Hub 正常），**应用镜像走 ACR**，
+服务器永远不需要访问 Docker Hub。CI 用公网端点推、服务器用 VPC 端点拉，同区域不走公网流量。
+
+### 其它关键取舍
+
 - **不占宿主端口**：容器只在内网，公网入口只有 Traefik 的 80/443。
-- **账账包保持原样**：仍在宿主机 nginx（127.0.0.1:8080 / docker 网关），由 Traefik 的 file provider 路由，不迁移。
+- **账账包保持原样**：仍在宿主机 nginx（`127.0.0.1:8080` + docker 网关），由 Traefik 的 file provider 路由，没有迁移。
+- **证书全部交给 Traefik**：certbot 定时任务已停用，`/etc/letsencrypt` 里是历史遗留，不再续期。
 
 ## 接入一个新仓库（三步）
 
@@ -47,6 +59,8 @@ jobs:
     secrets: inherit
 ```
 
+> `@v1` 是**移动 tag**：流程改一次，所有仓库下次部署自动用新版。要冻结某个仓库就改成具体 commit SHA。
+
 其它可选项（都有默认值，一般不用写）：
 
 | 输入 | 默认 | 说明 |
@@ -60,26 +74,30 @@ jobs:
 | `health_path` | `/` | 部署后健康检查路径 |
 | `memory_limit` | `256m` | 容器内存上限（这台机只有 3.5 GB，别乱调大） |
 
-### 2. 配 3 个 secret
+### 2. 配 5 个 secret
 
 ```powershell
-# 在仓库所在目录执行（需要 gh 已登录）
+# 在仓库所在目录执行（gh 已登录）
 .\scripts\onboard.ps1 -Repo zhaomaota97/my-app
 ```
 
 或者手动：
 
 ```powershell
-gh secret set DEPLOY_HOST    -R zhaomaota97/my-app -b "47.102.218.59"
-gh secret set DEPLOY_USER    -R zhaomaota97/my-app -b "deploy"
-gh secret set DEPLOY_SSH_KEY -R zhaomaota97/my-app -f "$env:USERPROFILE\.ssh\focus-deploy_20261213"
+$repo = "zhaomaota97/my-app"
+gh secret set DEPLOY_HOST    -R $repo -b "47.102.218.59"
+gh secret set DEPLOY_USER    -R $repo -b "deploy"
+gh secret set DEPLOY_SSH_KEY -R $repo -f "$env:USERPROFILE\.ssh\focus-deploy_20261213"
+gh secret set ACR_USERNAME   -R $repo -b "<阿里云 ACR 用户名>"
+gh secret set ACR_PASSWORD   -R $repo -b "<阿里云 ACR 固定密码>"
 ```
 
-> 同一个密钥对所有仓库通用，私钥只存在你本机和 GitHub Secrets，**不要入库**。
+> `DEPLOY_SSH_KEY` 是所有仓库共用的部署私钥，只存在于你本机和 GitHub Secrets，**不要入库**。
+> `ACR_*` 在阿里云控制台 → 容器镜像服务 → 访问凭证 里查看/重置。
 
 ### 3. 加 DNS
 
-`my.focus.beer` → A 记录指向 `47.102.218.59`。建议在阿里云 DNS 直接加一条泛解析 `*.focus.beer`，以后新应用就不用再动 DNS。
+`my.focus.beer` → A 记录指向 `47.102.218.59`。建议加一条泛解析 `*.focus.beer`，以后新应用不用再动 DNS。
 
 然后推 `main` 即可。
 
@@ -88,23 +106,24 @@ gh secret set DEPLOY_SSH_KEY -R zhaomaota97/my-app -f "$env:USERPROFILE\.ssh\foc
 | 路径 | 内容 |
 |---|---|
 | `/srv/edge/traefik/` | Traefik 的 compose + `traefik.yml` + `dynamic/`（宿主服务的路由） |
-| `/srv/edge/traefik/data/acme.json` | Let's Encrypt 证书账户与证书（**别删，删了会重新申请**） |
-| `/srv/stack/<app>/compose.yml` | 由流水线渲染，**不要手改**，下次部署会被覆盖 |
+| `/srv/edge/traefik/data/acme.json` | Let's Encrypt 证书（**别删，删了会重新申请**） |
+| `/srv/stack/<app>/compose.yml` | 流水线渲染，**不要手改**，下次部署会覆盖 |
 | `/srv/stack/<app>/compose.prev.yml` | 上一个版本，回滚用 |
+| `/home/deploy/.docker/config.json` | ACR 登录凭据（600，仅 deploy 可读） |
 
-常用命令（用 `deploy` 用户）：
+常用命令：
 
 ```bash
 ssh deploy@47.102.218.59
-docker ps                                    # 所有容器
-docker logs -f <app>                         # 应用日志
+docker ps                                      # 所有容器
+docker logs -f <app>                           # 应用日志
 cd /srv/stack/<app> && docker compose logs -f
-docker exec traefik traefik healthcheck      # 边缘自检
+docker exec traefik traefik healthcheck        # 边缘自检
 ```
 
 ## 回滚
 
-部署健康检查失败会自动回滚到 `compose.prev.yml` 并让流水线失败（会给你发邮件）。
+部署健康检查失败会**自动**回滚到 `compose.prev.yml` 并让流水线失败（会发邮件）。
 手动回滚：
 
 ```bash
@@ -113,12 +132,16 @@ cp compose.prev.yml compose.yml
 docker compose -p <app> up -d
 ```
 
+镜像都在 ACR 里，任何历史 SHA 都能重新拉起来：
+`docker compose -p <app> pull` 前把 `image:` 的 tag 改成目标 SHA 即可。
+
 ## 排查清单
 
 | 现象 | 先看什么 |
 |---|---|
-| 502 / Bad Gateway | 容器没起：`docker ps -a`、`docker logs <app>`；端口写错（`port` 输入要和容器内监听一致） |
-| 证书不对 / 提示不安全 | Traefik 日志 `docker logs traefik \| grep -i acme`；确认 80 端口对外可达（HTTP-01 要用） |
-| 一直 404 | 域名没匹配上：`docker exec traefik traefik show` 或看路由标签是否生效 |
-| Actions 失败在 SSH 步骤 | `DEPLOY_SSH_KEY` 是不是完整的私钥、`DEPLOY_USER` 是否是 `deploy` |
-| 镜像传到一半断 | 重跑 workflow 即可；`docker load` 是幂等的 |
+| 502 / Bad Gateway | 容器没起：`docker ps -a`、`docker logs <app>`；`port` 输入要和容器内监听一致 |
+| 证书不对 / 提示不安全 | `docker logs traefik \| grep -i acme`；确认 80 端口对外可达（HTTP-01 要用） |
+| 一直 404 | 域名没匹配上：确认 compose 里 `rule=` 标签生效（`cat /srv/stack/<app>/compose.yml`） |
+| ACR 拉取失败 | `docker login` 是否失效；`docker pull <镜像>` 手动试 |
+| Actions 失败在 SSH 步骤 | `DEPLOY_SSH_KEY` 是否完整、`DEPLOY_USER` 是否是 `deploy` |
+| image pull denied | ACR 里对应仓库不存在（个人版要先在控制台建仓库），或 ACR 凭据过期 |
