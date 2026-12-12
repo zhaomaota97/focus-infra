@@ -74,18 +74,25 @@ jobs:
 | `dockerfile` | `Dockerfile` | `type: docker` 时的路径 |
 | `health_path` | `/` | 部署后健康检查路径 |
 | `memory_limit` | `256m` | 容器内存上限（这台机只有 3.5 GB，别乱调大） |
+| `transport` | `acr` | `acr` 推镜像仓库；**`ssh` 不走 ACR**，构建完 `docker save \| ssh \| docker load` 直接传服务器（新应用名不必先在 ACR 建仓库） |
+| `use_env_file` | `false` | 把服务器 `/srv/stack/<app>/.env` 作为容器环境变量（compose `env_file`） |
+| `data_network` | `false` | 额外接入共享 `data` 网络，用于连 `platform-postgres` |
+| `domain` | 空 | 留空 = 内网服务：不建 Traefik 路由、跳过 HTTP 健康检查（数据库这类服务用） |
 
 三种类型怎么选：
 
 | 场景 | type | 例子 |
 |---|---|---|
 | 前端静态站（Vite/React…） | `static` | focus-website |
-| 自己的后端（有 Dockerfile） | `docker` | llm-gateway |
+| 自己的后端（有 Dockerfile） | `docker` | caixin-web、llm-gateway |
 | 第三方现成镜像（单容器） | `image` | `source_image: postgres:15` |
-| 多容器栈（服务 + 数据库） | `compose` | focus-auth（Logto + PostgreSQL） |
+| 多容器栈（服务 + 数据库） | `compose` | focus-auth、focus-db |
 
 > `type: image` 的意义：让 **CI 去 Docker Hub 拉镜像**，重打 tag 后推进 ACR，服务器再从 ACR 内网拉。
 > 这样第三方服务也永远不需要服务器能访问 Docker Hub。
+
+> `transport: ssh` 的意义：**新建的应用名在 ACR 里没有仓库时**（ACR 不会自动建），照样能部署。
+> 代价是每次部署要把镜像经 SSH 传一遍（几百 MB 级别，约 30–60 s），所以老应用仍优先用 `acr`。
 
 > `type: compose` 的意义：一个仓库里放 `docker-compose.yml`，流水线**在 runner 上把镜像拉齐**（`docker compose pull`），
 > `docker save | ssh | docker load` 传到服务器后 `up -d`。这样多容器栈（Logto + Postgres）也不需要 ACR 建仓库。
