@@ -163,7 +163,7 @@ jobs:
           if [ "${{ inputs.type }}" = "static" ]; then
             ${{ inputs.build_command }}
 
-            printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  location /assets/ {\n    expires 30d;\n    add_header Cache-Control "public, immutable";\n    try_files $uri =404;\n  }\n  location / { try_files $uri $uri/ /index.html; }\n}\n' > nginx.deploy.conf
+            printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  # 相对跳转：nginx 在容器里只看到 http，绝对跳转会写成 http://，把 HTTPS 丢掉\n  absolute_redirect off;\n  location /assets/ {\n    expires 30d;\n    add_header Cache-Control "public, immutable";\n    try_files $uri =404;\n  }\n  location / { try_files $uri $uri/ /index.html; }\n}\n' > nginx.deploy.conf
 
             cat > Dockerfile.deploy <<'DOCKERFILE'
           FROM nginx:1.27-alpine
