@@ -163,7 +163,7 @@ jobs:
           if [ "${{ inputs.type }}" = "static" ]; then
             ${{ inputs.build_command }}
 
-            printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  # 相对跳转：nginx 在容器里只看到 http，绝对跳转会写成 http://，把 HTTPS 丢掉\n  absolute_redirect off;\n  location /assets/ {\n    expires 30d;\n    add_header Cache-Control "public, immutable";\n    try_files $uri =404;\n  }\n  location / { try_files $uri $uri/ /index.html; }\n}\n' > nginx.deploy.conf
+            printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  # 相对跳转：nginx 在容器里只看到 http，绝对跳转会写成 http://，把 HTTPS 丢掉\n  absolute_redirect off;\n  location /download/ {\n    default_type application/vnd.android.package-archive;\n    gzip off;\n    add_header Cache-Control "public, max-age=300";\n  }\n  location /assets/ {\n    expires 30d;\n    add_header Cache-Control "public, immutable";\n    try_files $uri =404;\n  }\n  location / { try_files $uri $uri/ /index.html; }\n}\n' > nginx.deploy.conf
 
             cat > Dockerfile.deploy <<'DOCKERFILE'
           FROM nginx:1.27-alpine
@@ -291,6 +291,8 @@ jobs:
           ${TLS_SANS_LABEL}
                 - "traefik.http.services.${APP}.loadbalancer.server.port=${{ inputs.port }}"
                 - "traefik.http.middlewares.${APP}-compress.compress=true"
+                # 二进制包不能压缩：压缩会丢 Content-Length，安卓下载器就拿不到总大小、没有进度
+                - "traefik.http.middlewares.${APP}-compress.compress.excludedContentTypes=application/octet-stream,application/vnd.android.package-archive,image/png,image/jpeg,image/webp,video/mp4,audio/mpeg"
                 - "traefik.http.routers.${APP}.middlewares=${COMPRESS_MIDDLEWARE}"
           networks:
             edge:
