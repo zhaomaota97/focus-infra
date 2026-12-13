@@ -72,6 +72,11 @@ on:
         required: false
         type: string
         default: ''
+      compress:
+        description: 是否启用 gzip 压缩中间件（HTML/JSON 文本响应收益大）
+        required: false
+        type: boolean
+        default: false
       build_command:
         description: type=static 时的构建命令
         required: false
@@ -258,6 +263,11 @@ jobs:
             EXTRA_NET_ITEM="      - data"
           fi
 
+          COMPRESS_MIDDLEWARE=""
+          if [ "${{ inputs.compress }}" = "true" ]; then
+            COMPRESS_MIDDLEWARE="${APP}-compress"
+          fi
+
           cat > compose.yml <<EOF
           services:
             ${APP}:
@@ -280,6 +290,8 @@ jobs:
                 - "traefik.http.routers.${APP}.tls.domains[0].main=${MAIN}"
           ${TLS_SANS_LABEL}
                 - "traefik.http.services.${APP}.loadbalancer.server.port=${{ inputs.port }}"
+                - "traefik.http.middlewares.${APP}-compress.compress=true"
+                - "traefik.http.routers.${APP}.middlewares=${COMPRESS_MIDDLEWARE}"
           networks:
             edge:
               external: true
