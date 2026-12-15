@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <img alt="shell" src="https://img.shields.io/badge/PowerShell-7-5391FE?logo=powershell&logoColor=white" />
-  <img alt="gha" src="https://img.shields.io/badge/GitHub%20Actions-reusable%20workflow-2088FF?logo=githubactions&logoColor=white" />
-  <img alt="traefik" src="https://img.shields.io/badge/Traefik-v3-24A1C1?logo=traefikproxy&logoColor=white" />
-  <img alt="docker" src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white" />
+  <a href="https://github.com/zhaomaota97/focus-infra/commits/main"><img alt="last commit" src="https://img.shields.io/github/last-commit/zhaomaota97/focus-infra?color=3da639" /></a>
+  <img alt="stack" src="https://img.shields.io/badge/stack-Traefik-1f3a5f" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-3da639" />
-  <img alt="ecosystem" src="https://img.shields.io/badge/eco-Focus%20Suite-6f42c1" />
+  <img alt="deploy" src="https://img.shields.io/badge/deploy-ACR%20%2B%20Traefik-2496ed" />
+  <a href="https://github.com/zhaomaota97/focus-infra/blob/main/docs/ECOSYSTEM.md"><img alt="ecosystem" src="https://img.shields.io/badge/eco-Focus%20Suite-6f42c1" /></a>
+  <a href="https://github.com/zhaomaota97/focus-infra/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/zhaomaota97/focus-infra?style=social" /></a>
 </p>
 
 > **本仓库是 [Focus 生态](https://github.com/zhaomaota97/focus-infra/blob/main/docs/ECOSYSTEM.md) 的一部分**：
