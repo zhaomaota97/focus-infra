@@ -101,6 +101,7 @@ flowchart TB
 | [focus-website](https://github.com/zhaomaota97/focus-website) | **官网 / 导航**：项目入口、下载页、状态说明 | React · Vite | `focus.beer` | focus-infra |
 | [focus-study](https://github.com/zhaomaota97/focus-study) | **实验项目**：学习/原型验证 | TypeScript | — | — |
 | [focus-word](https://github.com/zhaomaota97/focus-word) | **实验项目**：独立 H5 客户端与本地兼容后端 | TypeScript | — | — |
+| [caixin-reader](https://github.com/zhaomaota97/caixin-reader) | **实验项目**：Chrome MV3 阅读模式扩展（正文快照 / 主题重建） | JavaScript · Chrome Extension | — | — |
 
 ---
 
